@@ -335,4 +335,268 @@ For examples that use the critic model (e.g., `34_critic_example.py`), the criti
 - Ruff ignores `ARG` (unused arguments) under `tests/**/*.py` to allow pytest fixtures.
 - Repository guidance lives in `AGENTS.md` (loaded as a third-party skill file).
 </REPO_CONFIG_NOTES>
+
+<KNOWLEDGE_BASE>
+
+## Knowledge Base: OpenHands SDK Architecture
+
+**Version:** This knowledge base is current as of commit `13bcf023c9f613ff9f2f8eb05274d3bcb09eeb04`
+
+This section provides a comprehensive overview of the OpenHands SDK's data structures, code organization, and design decisions for debugging and interpreting results.
+
+---
+
+### 1. Project Structure
+
+The SDK is organized as a monorepo with the following main packages:
+
+| Package | Purpose |
+|---------|---------|
+| `openhands-sdk/` | Core SDK - agent, LLM, tools, conversation management |
+| `openhands-tools/` | Built-in tools (terminal, file editor, etc.) |
+| `openhands-workspace/` | Workspace implementations (local, remote) |
+| `openhands-agent-server/` | Server runtime for remote agent execution |
+| `examples/` | Runnable example patterns |
+| `tests/` | Test suite organized by domain |
+
+---
+
+### 2. Core Data Structures
+
+#### 2.1 Agent (`openhands.sdk.agent`)
+
+**`Agent`** - Main agent implementation (extends `AgentBase` and `CriticMixin`)
+- Core execution logic for running AI agents
+- Handles tool interactions, message processing, and action execution
+- Key fields:
+  - `llm`: LLM configuration
+  - `tools`: List of available tools
+  - `system_prompt`: Initial system prompt
+  - `max_steps`: Maximum steps per run
+
+**`AgentBase`** - Abstract base class for all agents
+- Defines the interface all agents must implement
+- Stateless - fully defined by configuration
+- Uses Pydantic for configuration with `frozen=True`
+
+#### 2.2 LLM (`openhands.sdk.llm`)
+
+**`LLM`** - Main LLM wrapper (wraps `litellm`)
+- Handles API calls to various LLM providers (OpenAI, Anthropic, Google, etc.)
+- Supports both Chat Completions and Responses APIs
+- Key features:
+  - Function calling (native and non-native)
+  - Streaming support
+  - Token counting and limits
+  - Retry logic via `RetryMixin`
+  - Telemetry and metrics
+
+**`Message`** - LLM message representation
+- Role: system, user, assistant
+- Content: TextContent, ImageContent, or mixed
+- Optional tool_calls for assistant messages
+- Optional thinking_blocks for reasoning models
+
+**`MessageToolCall`** - Transport-agnostic tool call
+- Canonical `id`, `name`, `arguments` (JSON string)
+- `origin`: "completion" or "responses" (API family)
+
+#### 2.3 Tools (`openhands.sdk.tool`)
+
+**`Tool`** - Abstract base class for tools
+- Each tool has a `name`, description, and parameter schema
+- Generates `Action` (request) and `Observation` (result) objects
+- Key subclasses: `Action` and `Observation` (via `Schema`)
+
+**`ToolDefinition`** - Serializable tool specification
+- Used for LLM function calling
+- Contains name, description, parameter schema
+
+**`ToolAnnotations`** - Hints about tool behavior
+- `readOnlyHint`: Tool doesn't modify environment
+- `openWorldHint`: Tool accesses external resources
+- `anyOfHint`: Disambiguates similar tools
+
+#### 2.4 Conversation (`openhands.sdk.conversation`)
+
+**`Conversation`** - Factory class for creating conversations
+- Automatically creates `LocalConversation` or `RemoteConversation` based on workspace
+- Handles the agent execution loop
+
+**`LocalConversation`** - Local agent execution
+- Runs agent in-process
+- Manages event history and state
+
+**`RemoteConversation`** - Remote agent execution
+- Connects to agent server via WebSocket
+- For server-based deployments
+
+**`ConversationState`** - Persisted conversation state
+- Contains: id, agent, workspace, persistence_dir, max_iterations
+- Tracks: status (ExecutionStatus), event log, metrics
+
+**`ConversationExecutionStatus`** - Enum of states:
+- `IDLE` - Ready to receive tasks
+- `RUNNING` - Actively processing
+- `PAUSED` - Paused by user
+- `WAITING_FOR_CONFIRMATION` - Waiting for user confirmation
+- `FINISHED` - Completed successfully
+- `ERROR` - Encountered error
+- `STUCK` - Unable to proceed (loop detection)
+- `DELETING` - Being deleted
+
+#### 2.5 Events (`openhands.sdk.event`)
+
+**`Event`** - Base class for all events (frozen, immutable)
+- Fields: `id` (UUID), `timestamp` (ISO format), `source` (agent/user/system)
+- `visualize()` method for Rich text display
+
+**`LLMConvertibleEvent`** - Events that can convert to LLM messages
+- `to_llm_message()` - Convert to `Message`
+- `events_to_messages()` - Batch conversion for event streams
+
+**`ActionEvent`** - Agent action event
+- Contains: `thought`, `reasoning_content`, `thinking_blocks`
+- `action`: The executed Action (or None if non-executable)
+- `tool_call`: Raw tool call from LLM
+- `llm_response_id`: Links to source LLM response
+- `security_risk`: Risk assessment
+- `critic_result`: Optional critic evaluation
+
+**`ObservationEvent`** - Tool result event
+- Contains: `observation` (Observation from tool)
+- `tool_call_id`: Links to source action
+
+**`MessageEvent`** - User/system message event
+- Contains: `message` (LLM Message)
+
+---
+
+### 3. Key Design Patterns
+
+#### 3.1 Pydantic Models with Immutability
+- Most core classes use `frozen=True` for immutability
+- Enables safe serialization, hashing, and concurrent access
+- Agents are stateless and fully defined by configuration
+
+#### 3.2 Discriminated Unions
+- `DiscriminatedUnionMixin` enables type-based discriminated unions
+- Used for: Event types, Workspace types, Action/Observation schemas
+- Enables pattern matching and type-safe conditionals
+
+#### 3.3 Event Sourcing
+- Conversations store complete event history
+- Events are immutable and append-only
+- State is reconstructed from events
+
+#### 3.4 Context Managers
+- Workspaces implement context manager protocol
+- `LocalWorkspace` and `RemoteWorkspace` both support `with` statements
+- Ensures proper resource cleanup
+
+#### 3.5 Mixins for Cross-Cutting Concerns
+- `CriticMixin`: Adds critic evaluation capability to agents
+- `RetryMixin`: Adds retry logic to LLM calls
+- `NonNativeToolCallingMixin`: Handles function calling for non-native models
+
+---
+
+### 4. Security Model
+
+**`SecurityRisk`** - Enum of risk levels:
+- `UNKNOWN` - Could not determine risk
+- `LOW` - Safe operation
+- `MEDIUM` - Moderate impact, review recommended
+- `HIGH` - Significant impact, confirmation required
+
+Risk assessment happens at multiple levels:
+1. **LLM Prediction**: Model predicts risk for actions
+2. **Security Analyzer**: Static analysis of action parameters
+3. **Confirmation Policy**: User confirmation for high-risk actions
+
+---
+
+### 5. Key Abstractions
+
+#### 5.1 Agent Loop Flow
+```
+User Message → LocalConversation → Agent.step()
+  → LLM Completion (with tools)
+  → ActionEvent (with tool calls)
+  → Tool Execution
+  → ObservationEvent
+  → (repeat until finished)
+```
+
+#### 5.2 Event Conversion
+- Events → LLM Messages: `LLMConvertibleEvent.events_to_messages()`
+- LLM Messages → Events: `ActionEvent.from_llm_response()`
+
+#### 5.3 Context Window Management
+- `Condenser` - Reduces conversation history for context limits
+- `LLMSummarizingCondenser` - Uses LLM to summarize old messages
+- `AgentContext` - Unified container for prompt extensions
+
+---
+
+### 6. Common Debugging Patterns
+
+#### 6.1 Inspecting Agent Decisions
+```python
+# Get last action event
+last_event = conversation.get_events()[-1]
+if isinstance(last_event, ActionEvent):
+    print(f"Thought: {last_event.thought}")
+    print(f"Action: {last_event.action}")
+    print(f"Risk: {last_event.security_risk}")
+```
+
+#### 6.2 Understanding Token Usage
+```python
+stats = conversation.get_stats()
+print(f"Total tokens: {stats.accumulated_token_count}")
+print(f"LLM calls: {stats.llm_call_count}")
+```
+
+#### 6.3 Finding Stuck Conversations
+- Check `ConversationExecutionStatus.STUCK`
+- Review stuck_detector logs
+- Look for repeated action patterns in event history
+
+#### 6.4 Serialization Issues
+- All events are frozen (immutable)
+- Use `model_dump()` for JSON serialization
+- Use `model_validate()` for deserialization
+
+---
+
+### 7. File Organization
+
+| Directory | Contents |
+|-----------|----------|
+| `agent/` | Agent implementations, prompts |
+| `llm/` | LLM wrapper, message types, auth |
+| `tool/` | Tool base classes, registry, schema |
+| `conversation/` | Conversation management, state |
+| `event/` | Event types, converters |
+| `context/` | AgentContext, condensers, skills |
+| `workspace/` | Workspace implementations |
+| `security/` | Risk assessment, analyzers |
+| `mcp/` | Model Context Protocol support |
+| `io/` | File stores, caching |
+| `hooks/` | Conversation lifecycle hooks |
+
+---
+
+### 8. Testing Patterns
+
+- **Unit Tests**: `tests/sdk/<module>/test_*.py`
+- **Integration Tests**: `tests/integration/tests/`
+- **Behavior Tests**: `tests/integration/tests/b##_*.py`
+- Run tests: `uv run pytest`
+
+---
+
+</KNOWLEDGE_BASE>
+
 </REPO>
